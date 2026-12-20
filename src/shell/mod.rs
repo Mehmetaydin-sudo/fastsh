@@ -1346,11 +1346,11 @@ mod tests {
         );
         assert_eq!(
             preprocess_command(r#"echo "foo\\" > /dev/null"#),
-            r#"echo "foo\\" > NUL"#
+            r#"echo "foo"'\' > NUL"#
         );
         assert_eq!(
             preprocess_command(r#"echo "foo\\"; ls /f/bar"#),
-            r#"echo "foo\\"; ls F:/bar"#
+            r#"echo "foo"'\'; ls F:/bar"#
         );
         let sed_out = run_command(r#"sed "/a/d" data.txt"#, Some(&cwd), None)
             .await
@@ -2419,7 +2419,7 @@ mod tests {
             preprocess_command(r#"ls "\\server\share\\""#),
             r#"ls "//server/share/""#
         );
-        assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo "\\""#);
+        assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo '\'"#);
         // Double-quoted `\\` emits one `\` unless the next char would pair with it in deno
         assert_eq!(preprocess_command(r#"echo "a\\b""#), r#"echo "a\b""#);
         assert_eq!(preprocess_command(r#"echo "a\\\(b""#), r#"echo "a\\\(b""#);
@@ -4818,6 +4818,51 @@ mod tests {
         assert!(!r_pipe.stdout.contains("other()"), "stdout={:?}", r_pipe.stdout);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn double_quoted_trailing_escaped_backslashes_close_cleanly() {
+        let cases = [
+            (r#"echo "a\\""#, "a\\\n"),
+            (r#"echo "a\\\\""#, "a\\\\\n"),
+            (r#"echo "a\\\\\\""#, "a\\\\\\\n"),
+            (r#"echo "\\""#, "\\\n"),
+            (r#"echo "a\\\"b""#, "a\\\"b\n"),
+            (r#"echo "a\\\\\"b""#, "a\\\\\"b\n"),
+            (r#"echo "a\\\"\\""#, "a\\\"\\\n"),
+            (r#"echo "a\\" "b\\""#, "a\\ b\\\n"),
+            (r#"echo "a\\" > /dev/null && echo ok"#, "ok\n"),
+            (r#"echo "prefix:C:\dir\\""#, "prefix:C:\\dir\\\n"),
+            (r#"echo 'C:\dir\' | rg -F "C:\dir\\""#, "C:\\dir\\\n"),
+        ];
+        for (cmd, expected) in cases {
+            let res = run_command(cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.exit_code, 0, "cmd={cmd:?} stderr={}", res.stderr);
+            assert_eq!(res.stdout, expected, "cmd={cmd:?}");
+        }
+
+        // `echo "C:\dir\\"` must close and execute without a parse error regardless of path rewriting.
+        let win_dir = run_command(r#"echo "C:\dir\\""#, None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(win_dir.exit_code, 0, "stderr={}", win_dir.stderr);
+        assert!(
+            matches!(win_dir.stdout.trim_end(), r"C:\dir\" | "C:/dir/"),
+            "stdout={:?}",
+            win_dir.stdout
+        );
+
+        // Truly unclosed double quotes must still fail with `Expected closing double quote`.
+        for unclosed in [r#"echo "a\""#, r#"echo "a\\\""#, r#"echo "a\\"#] {
+            let err = run_command(unclosed, None, Some(5_000))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Expected closing double quote"),
+                "cmd={unclosed:?} err={err:?}"
+            );
+        }
     }
 
     #[tokio::test]

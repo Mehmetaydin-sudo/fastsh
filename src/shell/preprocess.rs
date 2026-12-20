@@ -831,6 +831,7 @@ fn preprocess_command_full(cmd: &str) -> String {
 
         // Double-quoted segment `"..."`
         if b == b'"' {
+            let dq_out_start = out.len();
             out.push('"');
             i += 1;
             while i < bytes.len() {
@@ -924,15 +925,55 @@ fn preprocess_command_full(cmd: &str) -> String {
                     }
                 }
 
+                if cur == b'\\' {
+                    let mut run = 1usize;
+                    while i + run < bytes.len() && bytes[i + run] == b'\\' {
+                        run += 1;
+                    }
+                    if bytes.get(i + run) == Some(&b'"') {
+                        if run.is_multiple_of(2) {
+                            // POSIX `\\` pairs immediately before the closing `"` produce
+                            // `run / 2` literal backslashes and close the double-quoted string.
+                            // `deno_task_shell` 0.33 sets `was_escape = true` on every `\` (never
+                            // toggling on `\\`), so any `\` right before `"` would be misparsed
+                            // as escaping the closing quote. Close the double quote before the
+                            // backslashes and emit them in an adjacent single-quoted segment of
+                            // the same word.
+                            if out.len() == dq_out_start + 1 {
+                                out.pop();
+                            } else {
+                                out.push('"');
+                            }
+                            out.push('\'');
+                            for _ in 0..(run / 2) {
+                                out.push('\\');
+                            }
+                            out.push('\'');
+                            i += run + 1;
+                            break;
+                        }
+                        // Odd run before `"`: `run / 2` literal backslashes + one escaped `\"`.
+                        // Emit `(run / 2) + 1` backslashes followed by `"`: in `deno_task_shell`
+                        // 0.33 the preceding backslashes stay literal and the final `\"` escapes
+                        // the quote while staying inside the double-quoted string.
+                        for _ in 0..=(run / 2) {
+                            out.push('\\');
+                        }
+                        out.push('"');
+                        i += run + 1;
+                        continue;
+                    }
+                }
+
                 if cur == b'\\' && bytes.get(i + 1) == Some(&b'\\') {
                     // POSIX `\\` is one literal backslash, but `deno_task_shell` 0.33 never treats
                     // `\\` as an escape inside double quotes: a lone `\` stays literal unless the
                     // next char is in its escape set. Emit a single `\` when the following char
-                    // cannot pair with it; keep `\\` before deno escape chars, line breaks and
-                    // the closing quote, where a single `\` would change the parse.
+                    // cannot pair with it; keep `\\` before deno escape chars and line breaks,
+                    // where a single `\` would change the parse.
                     let keep_pair = matches!(
                         bytes.get(i + 2).copied(),
-                        None | Some(b'(' | b')' | b'~' | b'\'' | b'$' | b'`' | b'"' | b'\n' | b'\r')
+                        None | Some(b'(' | b')' | b'~' | b'\'' | b'$' | b'`' | b'\n' | b'\r')
                     );
                     out.push_str(if keep_pair { "\\\\" } else { "\\" });
                     i += 2;
