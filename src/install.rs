@@ -2190,6 +2190,16 @@ pub fn run_install_with_mode(
             continue;
         }
         if dry_run {
+            if let Err(e) = validate_existing_target_config(t) {
+                t.detected = false;
+                out.push_str(&format!(
+                    "  ⚠ {:<15} warning (cannot update {}): {}\n",
+                    t.name,
+                    t.config_path.display(),
+                    e
+                ));
+                continue;
+            }
             updated_or_planned += 1;
             out.push_str(&format!(
                 "  ✔ {:<15} would update {}\n",
@@ -2374,6 +2384,13 @@ pub fn run_install_with_mode(
                 match h {
                     HookTarget::Json { path, kind, detected: true, .. } => {
                         if dry_run {
+                            if let Err(e) = validate_existing_json_file(path, None) {
+                                out.push_str(&format!(
+                                    "  ⚠ warning (cannot update {}): {e}\n",
+                                    path.display()
+                                ));
+                                continue;
+                            }
                             if *kind == JsonHookKind::AtomCode {
                                 let check = read_json_object_or_empty(path).and_then(|mut root| {
                                     atomcode_hooks_for_update(&mut root).map(|_| ())
@@ -3138,13 +3155,17 @@ fn remove_start_menu_shortcut(_shortcut_path: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".fastsh.bak");
+    PathBuf::from(bak)
+}
+
 fn ensure_backup(path: &Path) -> Result<bool, String> {
     if !path.is_file() {
         return Ok(false);
     }
-    let mut bak = path.as_os_str().to_os_string();
-    bak.push(".fastsh.bak");
-    let bak_path = PathBuf::from(bak);
+    let bak_path = backup_path_for(path);
     if bak_path.exists() {
         return Ok(false);
     }
@@ -3227,11 +3248,19 @@ fn strip_jsonc(raw: &str) -> String {
                 i += 1;
             }
         } else if bytes[i..].starts_with(b"/*") {
+            no_comments.extend_from_slice(b"  ");
             i += 2;
             while i < bytes.len() {
                 if bytes[i..].starts_with(b"*/") {
+                    no_comments.extend_from_slice(b"  ");
                     i += 2;
                     break;
+                }
+                match bytes[i] {
+                    b'\n' => no_comments.push(b'\n'),
+                    b'\r' => no_comments.push(b'\r'),
+                    b if (b & 0xC0) != 0x80 => no_comments.push(b' '),
+                    _ => {}
                 }
                 i += 1;
             }
@@ -3264,7 +3293,9 @@ fn strip_jsonc(raw: &str) -> String {
             while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
                 k += 1;
             }
-            if !matches!(no_comments.get(k), Some(&b'}') | Some(&b']')) {
+            if matches!(no_comments.get(k), Some(&b'}') | Some(&b']')) {
+                clean.push(b' ');
+            } else {
                 clean.push(b);
             }
         } else {
@@ -3809,9 +3840,84 @@ fn prune_empty_nested_json_path(root: &mut Value, json_path: &[&str]) {
     }
 }
 
-fn parse_json_str(raw: &str) -> Result<Value, String> {
+fn parse_json_value(raw: &str) -> Result<Value, serde_json::Error> {
     let clean = strip_jsonc(strip_bom(raw));
-    serde_json::from_str::<Value>(&clean).map_err(|e| format!("invalid JSON: {e}"))
+    serde_json::from_str::<Value>(&clean)
+}
+
+fn parse_json_str(raw: &str) -> Result<Value, String> {
+    parse_json_value(raw).map_err(|e| format!("invalid JSON: {e}"))
+}
+
+fn format_json_parse_error(
+    err: &serde_json::Error,
+    backup_note: Option<&str>,
+    is_dry_run: bool,
+) -> String {
+    let line = err.line();
+    let col = err.column();
+    if is_dry_run {
+        format!(
+            "invalid JSON at line {line}, column {col} ({err}). Fix the JSON syntax near line {line}, column {col} (or replace/reset the file) before running `fastsh install`."
+        )
+    } else if let Some(note) = backup_note {
+        format!(
+            "invalid JSON at line {line}, column {col} ({err}); {note}. Fix the JSON syntax near line {line}, column {col} (or restore/reset the file) and re-run `fastsh install`."
+        )
+    } else {
+        format!(
+            "invalid JSON at line {line}, column {col} ({err}). Fix the JSON syntax near line {line}, column {col} (or restore/reset the file) and re-run `fastsh install`."
+        )
+    }
+}
+
+fn parse_json_for_install(file_path: &Path, raw: &str) -> Result<Value, String> {
+    let body = strip_bom(raw);
+    if body.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    match parse_json_value(body) {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            let bak_path = backup_path_for(file_path);
+            let backup_note = match ensure_backup(file_path) {
+                Ok(true) => format!("backup saved to {}", bak_path.display()),
+                Ok(false) => format!("existing backup preserved at {}", bak_path.display()),
+                Err(be) => be,
+            };
+            Err(format_json_parse_error(&err, Some(&backup_note), false))
+        }
+    }
+}
+
+fn validate_existing_json_file(file_path: &Path, json_path: Option<&[&str]>) -> Result<(), String> {
+    if !file_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(file_path).map_err(|e| format!("read error: {e}"))?;
+    let body = strip_bom(&raw);
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+    let mut root_val =
+        parse_json_value(body).map_err(|e| format_json_parse_error(&e, None, true))?;
+    if !root_val.is_object() {
+        return Err("top-level JSON value must be an object".to_string());
+    }
+    if let Some(path) = json_path {
+        let _ = json_ensure_obj_path(&mut root_val, path)?;
+    }
+    Ok(())
+}
+
+fn validate_existing_target_config(target: &AgentTarget) -> Result<(), String> {
+    match target.kind {
+        TargetConfigKind::Spec(ConfigKindSpec::JsonServers { path, .. })
+        | TargetConfigKind::T3Stdio { path } => {
+            validate_existing_json_file(&target.config_path, Some(path))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> bool {
@@ -3892,8 +3998,8 @@ pub(crate) fn upsert_json_t3_stdio(
         None
     };
     let mut root_val = match existing_raw.as_deref() {
-        Some(raw) if !strip_bom(raw).trim().is_empty() => parse_json_str(strip_bom(raw).trim())?,
-        _ => Value::Object(Map::new()),
+        Some(raw) => parse_json_for_install(file_path, raw)?,
+        None => Value::Object(Map::new()),
     };
     let _ = root_val
         .as_object_mut()
@@ -3975,8 +4081,8 @@ fn upsert_json_servers(
         None
     };
     let mut root_val = match existing_raw.as_deref() {
-        Some(raw) if !strip_bom(raw).trim().is_empty() => parse_json_str(strip_bom(raw).trim())?,
-        _ => Value::Object(Map::new()),
+        Some(raw) => parse_json_for_install(file_path, raw)?,
+        None => Value::Object(Map::new()),
     };
     let root_obj = root_val
         .as_object_mut()
@@ -4108,11 +4214,10 @@ fn upsert_json_servers(
 fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, String> {
     let raw = fs::read_to_string(file_path).map_err(|e| format!("read error: {e}"))?;
     let body = strip_bom(&raw);
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
+    if body.trim().is_empty() {
         return Ok(false);
     }
-    let mut root_val = parse_json_str(trimmed)?;
+    let mut root_val = parse_json_str(body)?;
     let Some(servers_obj) = json_get_obj_path_mut(&mut root_val, json_path) else {
         return Ok(false);
     };
@@ -4147,11 +4252,11 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value, String> {
         return Ok(Value::Object(Map::new()));
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-    let trimmed = strip_bom(&raw).trim();
-    if trimmed.is_empty() {
+    let body = strip_bom(&raw);
+    if body.trim().is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    parse_json_str(trimmed)
+    parse_json_str(body)
 }
 
 fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
@@ -4362,7 +4467,12 @@ fn atomcode_hooks_for_update(root: &mut Value) -> Result<&mut Map<String, Value>
 }
 
 fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Result<bool, String> {
-    let mut root_val = read_json_object_or_empty(path)?;
+    let mut root_val = if path.is_file() {
+        let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+        parse_json_for_install(path, &raw)?
+    } else {
+        Value::Object(Map::new())
+    };
     let root_obj = root_val
         .as_object_mut()
         .ok_or_else(|| "top-level hooks JSON value must be an object".to_string())?;
@@ -9593,5 +9703,217 @@ console.log("GUARD_TRUTH_TABLE_OK");
                 "missing curl carve-out in {naming:?}:\n{rule}"
             );
         }
+    }
+
+    #[test]
+    fn install_dry_run_warns_on_invalid_antigravity_json_and_accepts_valid_jsonc() {
+        let (base, homes) = temp_homes("dry_run_invalid_json");
+        let cfg_dir = homes.user_profile.join(".gemini").join("config");
+        let legacy_dir = homes.user_profile.join(".gemini").join("antigravity");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let cfg_path = cfg_dir.join("mcp_config.json");
+        let legacy_path = legacy_dir.join("mcp_config.json");
+
+        // 13-line truncated JSON object (line 13 closes `mcpServers`, missing outer `}`)
+        // -> EOF at line 13 column 1 (matches Issue #188).
+        let truncated = concat!(
+            "{\n",
+            "  \"mcpServers\": {\n",
+            "    \"other\": {\n",
+            "      \"command\": \"tool.exe\",\n",
+            "      \"args\": [\n",
+            "        \"--serve\",\n",
+            "        \"--stdio\"\n",
+            "      ],\n",
+            "      \"env\": {\n",
+            "        \"MODE\": \"dev\"\n",
+            "      }\n",
+            "    }\n",
+            "}"
+        );
+        fs::write(&cfg_path, truncated).unwrap();
+        fs::write(&legacy_path, truncated).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let dry = run_install_with_opts(&homes, &exe, true, None, true, false).unwrap();
+
+        // Both targets must warn instead of saying "would update", with exact line/column info.
+        assert!(!dry.contains("would update"), "{dry}");
+        assert!(dry.contains("⚠ Antigravity"), "{dry}");
+        assert!(dry.contains("⚠ Antigravity IDE"), "{dry}");
+        assert!(dry.contains("line 13, column 1"), "{dry}");
+        assert!(dry.contains("EOF while parsing an object"), "{dry}");
+        assert!(!dry.contains("Agent Rules:"), "{dry}");
+        assert!(!dry.contains("Enforcement Hooks:"), "{dry}");
+
+        // Dry-run must make zero filesystem changes (no backups created, originals intact).
+        assert!(!backup_path_for(&cfg_path).exists());
+        assert!(!backup_path_for(&legacy_path).exists());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), truncated);
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), truncated);
+
+        // Valid JSONC (comments + multi-line block comment + trailing comma) passes dry-run.
+        let valid_jsonc = concat!(
+            "/*\n",
+            " * multi-line block comment\n",
+            " */\n",
+            "{\n",
+            "  // line comment\n",
+            "  \"mcpServers\": {\n",
+            "    \"other\": { \"command\": \"tool.exe\", },\n",
+            "  },\n",
+            "}\n"
+        );
+        fs::write(&cfg_path, valid_jsonc).unwrap();
+        fs::write(&legacy_path, valid_jsonc).unwrap();
+
+        let dry_ok = run_install_with_opts(&homes, &exe, true, None, true, false).unwrap();
+        assert!(!dry_ok.contains("⚠"), "{dry_ok}");
+        assert!(
+            dry_ok.contains(&format!("would update {}", cfg_path.display())),
+            "{dry_ok}"
+        );
+        assert!(
+            dry_ok.contains(&format!("would update {}", legacy_path.display())),
+            "{dry_ok}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_backs_up_malformed_json_and_reports_line_column_and_remediation() {
+        let (base, homes) = temp_homes("install_malformed_json_bak");
+        let cfg_dir = homes.user_profile.join(".gemini").join("config");
+        let legacy_dir = homes.user_profile.join(".gemini").join("antigravity");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let cfg_path = cfg_dir.join("mcp_config.json");
+        let legacy_path = legacy_dir.join("mcp_config.json");
+
+        // Primary: 13-line truncated JSON object -> EOF at line 13, column 1.
+        let truncated = concat!(
+            "{\n",
+            "  \"mcpServers\": {\n",
+            "    \"other\": {\n",
+            "      \"command\": \"tool.exe\",\n",
+            "      \"args\": [\n",
+            "        \"--serve\",\n",
+            "        \"--stdio\"\n",
+            "      ],\n",
+            "      \"env\": {\n",
+            "        \"MODE\": \"dev\"\n",
+            "      }\n",
+            "    }\n",
+            "}"
+        );
+        // Legacy: leading blank line + multi-line block comment + invalid token at line 7, column 15.
+        let malformed_jsonc = concat!(
+            "\n",
+            "/*\n",
+            " * keep line numbering accurate\n",
+            " */\n",
+            "{\n",
+            "  \"mcpServers\": {\n",
+            "    \"broken\": @bad\n",
+            "  }\n",
+            "}\n"
+        );
+        fs::write(&cfg_path, truncated).unwrap();
+        fs::write(&legacy_path, malformed_jsonc).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let err = run_install_with_opts(&homes, &exe, false, None, true, false)
+            .expect_err("all broken targets must return Err");
+
+        let cfg_bak = backup_path_for(&cfg_path);
+        let legacy_bak = backup_path_for(&legacy_path);
+
+        assert!(err.contains("all 2 detected target(s) failed"), "{err}");
+        assert!(err.contains("line 13, column 1"), "{err}");
+        assert!(err.contains("line 7, column 15"), "{err}");
+        assert!(
+            err.contains(&format!("backup saved to {}", cfg_bak.display())),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("backup saved to {}", legacy_bak.display())),
+            "{err}"
+        );
+        assert!(err.contains("re-run `fastsh install`"), "{err}");
+
+        // Both backups must exist with the exact original contents; originals must remain untouched.
+        assert_eq!(fs::read_to_string(&cfg_bak).unwrap(), truncated);
+        assert_eq!(fs::read_to_string(&legacy_bak).unwrap(), malformed_jsonc);
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), truncated);
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), malformed_jsonc);
+
+        // Re-running install must preserve an existing .fastsh.bak instead of overwriting it.
+        fs::write(&cfg_bak, "sentinel backup").unwrap();
+        let err2 = run_install_with_opts(&homes, &exe, false, None, false, false)
+            .expect_err("still broken on second run");
+        assert!(
+            err2.contains(&format!(
+                "existing backup preserved at {}",
+                cfg_bak.display()
+            )),
+            "{err2}"
+        );
+        assert_eq!(fs::read_to_string(&cfg_bak).unwrap(), "sentinel backup");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_dry_run_and_live_handle_invalid_json_hook_file() {
+        let (base, homes) = temp_homes("invalid_hook_json");
+        let cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let mcp_path = cfg_dir.join("mcp_config.json");
+        let hooks_path = cfg_dir.join("hooks.json");
+        fs::write(&mcp_path, "{}\n").unwrap();
+        let broken_hooks = "{\n  \"existing\": {\n}";
+        fs::write(&hooks_path, broken_hooks).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+
+        // Dry-run warns on broken hooks.json without modifying it or creating a backup.
+        let dry = run_install_with_opts(&homes, &exe, true, None, true, false).unwrap();
+        assert!(
+            dry.contains(&format!("would update {}", mcp_path.display())),
+            "{dry}"
+        );
+        assert!(
+            dry.contains(&format!(
+                "⚠ warning (cannot update {})",
+                hooks_path.display()
+            )),
+            "{dry}"
+        );
+        assert!(dry.contains("line 3, column 1"), "{dry}");
+        assert!(!backup_path_for(&hooks_path).exists());
+
+        // Live install updates mcp_config.json, backs up broken hooks.json, and reports remediation.
+        let live = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        let hooks_bak = backup_path_for(&hooks_path);
+        assert!(live.contains("updated"), "{live}");
+        assert!(
+            live.contains(&format!("✗ failed {}", hooks_path.display())),
+            "{live}"
+        );
+        assert!(live.contains("line 3, column 1"), "{live}");
+        assert!(
+            live.contains(&format!("backup saved to {}", hooks_bak.display())),
+            "{live}"
+        );
+        assert!(live.contains("re-run `fastsh install`"), "{live}");
+        assert_eq!(fs::read_to_string(&hooks_bak).unwrap(), broken_hooks);
+        assert_eq!(fs::read_to_string(&hooks_path).unwrap(), broken_hooks);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
