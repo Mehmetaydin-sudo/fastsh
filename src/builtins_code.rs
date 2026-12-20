@@ -2781,7 +2781,20 @@ fn eval_jq_depth(
                         .collect();
                     Ok(vec![Value::Array(items)])
                 }
-                _ => Err("jq: to_entries requires object".into()),
+                Value::Array(a) => {
+                    let items = a
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let mut obj = JqMap::new();
+                            obj.insert("key".into(), Value::Number(Number::from(i)));
+                            obj.insert("value".into(), v.clone());
+                            Value::Object(Box::new(obj))
+                        })
+                        .collect();
+                    Ok(vec![Value::Array(items)])
+                }
+                _ => Err("jq: to_entries requires object or array".into()),
             },
             "from_entries" => match input {
                 Value::Array(a) => {
@@ -4604,6 +4617,56 @@ mod tests {
         );
         assert_eq!(ev(r#".n | ltrimstr("3")"#, &doc).unwrap(), vec![serde_json::json!(3)]);
         assert!(parse_jq_expr("ltrimstr").is_err(), "ltrimstr requires an argument");
+    }
+
+    #[test]
+    fn jq_to_entries_supports_arrays_and_objects() {
+        let no_abort = AtomicBool::new(false);
+        let ev = |filter: &str, doc: serde_json::Value| {
+            let v: Value = doc.into();
+            eval_jq(&parse_jq_expr(filter).unwrap(), &v, &no_abort)
+        };
+
+        assert_eq!(
+            ev("to_entries", serde_json::json!(["a", "b"])).unwrap(),
+            vec![serde_json::json!([
+                {"key": 0, "value": "a"},
+                {"key": 1, "value": "b"}
+            ])]
+        );
+        assert_eq!(
+            ev("to_entries", serde_json::json!([])).unwrap(),
+            vec![serde_json::json!([])]
+        );
+        assert_eq!(
+            ev(
+                "to_entries",
+                serde_json::json!([{"x": 1}, [2, 3], null])
+            )
+            .unwrap(),
+            vec![serde_json::json!([
+                {"key": 0, "value": {"x": 1}},
+                {"key": 1, "value": [2, 3]},
+                {"key": 2, "value": null}
+            ])]
+        );
+        assert_eq!(
+            ev("to_entries", serde_json::json!({"a": 1, "b": 2})).unwrap(),
+            vec![serde_json::json!([
+                {"key": "a", "value": 1},
+                {"key": "b", "value": 2}
+            ])]
+        );
+
+        for bad in [
+            serde_json::json!(42),
+            serde_json::json!("hello"),
+            serde_json::json!(true),
+            serde_json::json!(null),
+        ] {
+            let err = ev("to_entries", bad).unwrap_err();
+            assert_eq!(err, "jq: to_entries requires object or array");
+        }
     }
 
     #[test]
