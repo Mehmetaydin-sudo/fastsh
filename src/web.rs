@@ -193,37 +193,176 @@ struct ProxyConfig {
     allow_cidrs: Vec<IpCidr>,
 }
 
-fn env_lookup_ci(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnvEntry {
+    /// Variable is present with a non-empty trimmed value.
+    Value(String),
+    /// Variable is explicitly present with an empty/whitespace value (shadows lower tiers).
+    Cleared,
+    /// Variable is absent at this tier (fall through to lower tiers).
+    Missing,
+}
+
+fn lookup_map_env_entry(map: &HashMap<OsString, OsString>, wanted: &str) -> EnvEntry {
+    if let Some(v) = map.get(std::ffi::OsStr::new(wanted)) {
+        let s = v.to_string_lossy().trim().to_string();
+        return if s.is_empty() {
+            EnvEntry::Cleared
+        } else {
+            EnvEntry::Value(s)
+        };
+    }
+    for (k, v) in map {
+        if k.to_string_lossy().eq_ignore_ascii_case(wanted) {
+            let s = v.to_string_lossy().trim().to_string();
+            return if s.is_empty() {
+                EnvEntry::Cleared
+            } else {
+                EnvEntry::Value(s)
+            };
+        }
+    }
+    EnvEntry::Missing
+}
+
+fn lookup_process_env_entry(wanted: &str) -> EnvEntry {
+    match std::env::var(wanted) {
+        Ok(v) => {
+            let s = v.trim().to_string();
+            if s.is_empty() {
+                EnvEntry::Cleared
+            } else {
+                EnvEntry::Value(s)
+            }
+        }
+        Err(_) => EnvEntry::Missing,
+    }
+}
+
+#[cfg(windows)]
+fn read_reg_env_string(
+    hive: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    name: &str,
+) -> Option<String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    const MAX_ENV_BYTES: u32 = 64 * 1024;
+    let subkey_w = wide_z(subkey);
+    let val_w = wide_z(name);
+    // Accepting both REG_SZ and REG_EXPAND_SZ lets Windows expand `%VAR%`
+    // references in REG_EXPAND_SZ environment values automatically.
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut bytes_len: u32 = 0;
+    let st1 = unsafe {
+        RegGetValueW(
+            hive,
+            subkey_w.as_ptr(),
+            val_w.as_ptr(),
+            flags,
+            null_mut(),
+            null_mut(),
+            &mut bytes_len,
+        )
+    };
+    if st1 != 0 || !(2..=MAX_ENV_BYTES).contains(&bytes_len) {
+        return None;
+    }
+    let mut buf: Vec<u16> = vec![0u16; (bytes_len as usize).div_ceil(2)];
+    let mut read_len: u32 = (buf.len() * 2) as u32;
+    let st2 = unsafe {
+        RegGetValueW(
+            hive,
+            subkey_w.as_ptr(),
+            val_w.as_ptr(),
+            flags,
+            null_mut(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut read_len,
+        )
+    };
+    if st2 != 0 {
+        return None;
+    }
+    let units_len = ((read_len as usize) / 2).min(buf.len());
+    let slice = &buf[..units_len];
+    let end = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
+    let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Reads a Windows user/system environment variable from the Registry (`HKCU\Environment`, then
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`) so long-running MCP
+/// server processes pick up newly added variables without restarting.
+#[cfg(windows)]
+fn read_windows_env_var(name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    read_reg_env_string(HKEY_CURRENT_USER, "Environment", name).or_else(|| {
+        read_reg_env_string(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            name,
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn read_windows_env_var(_name: &str) -> Option<String> {
+    None
+}
+
+fn env_lookup_ci_with_fallback(
+    env: Option<&HashMap<OsString, OsString>>,
+    keys: &[&str],
+    process_lookup: &dyn Fn(&str) -> EnvEntry,
+    registry_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
     if let Some(map) = env {
         // A key that is present but blank in the explicit env map deliberately
-        // clears the setting: never fall back to this process's own env for it.
+        // clears the setting: never fall back to process env or Windows registry for it.
         let mut shadowed_empty = false;
         for wanted in keys {
-            if let Some(v) = map.get(std::ffi::OsStr::new(wanted)) {
-                let s = v.to_string_lossy().trim().to_string();
-                if !s.is_empty() {
-                    return Some(s);
-                }
-                shadowed_empty = true;
-                continue;
-            }
-            for (k, v) in map {
-                if k.to_string_lossy().eq_ignore_ascii_case(wanted) {
-                    let s = v.to_string_lossy().trim().to_string();
-                    if !s.is_empty() {
-                        return Some(s);
-                    }
-                    shadowed_empty = true;
-                    break;
-                }
+            match lookup_map_env_entry(map, wanted) {
+                EnvEntry::Value(s) => return Some(s),
+                EnvEntry::Cleared => shadowed_empty = true,
+                EnvEntry::Missing => {}
             }
         }
         if shadowed_empty {
             return None;
         }
     }
+    let mut process_shadowed_empty = false;
     for wanted in keys {
-        if let Ok(v) = std::env::var(wanted) {
+        match process_lookup(wanted) {
+            EnvEntry::Value(s) => return Some(s),
+            EnvEntry::Cleared => process_shadowed_empty = true,
+            EnvEntry::Missing => {}
+        }
+    }
+    if process_shadowed_empty {
+        return None;
+    }
+    for (idx, wanted) in keys.iter().enumerate() {
+        // Windows registry value names are case-insensitive; skip duplicate ASCII-case variants.
+        if keys[..idx]
+            .iter()
+            .any(|prev| prev.eq_ignore_ascii_case(wanted))
+        {
+            continue;
+        }
+        if let Some(v) = registry_lookup(wanted) {
             let s = v.trim().to_string();
             if !s.is_empty() {
                 return Some(s);
@@ -231,6 +370,10 @@ fn env_lookup_ci(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Op
         }
     }
     None
+}
+
+fn env_lookup_ci(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Option<String> {
+    env_lookup_ci_with_fallback(env, keys, &lookup_process_env_entry, &read_windows_env_var)
 }
 
 fn normalize_proxy_uri(raw: &str, default_scheme: &str) -> Option<String> {
@@ -3750,7 +3893,39 @@ const SEARCH_PROVIDER_VARS_HINT: &str =
     "BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, SEARXNG_URL, or KEENABLE_API_KEY";
 
 pub fn detect_search_provider_with_env(env: &HashMap<OsString, OsString>) -> Option<SearchProvider> {
-    pick_search_provider(&|var| search_env_value(env, var))
+    detect_search_provider_with_fallback(env, &lookup_process_env_entry, &read_windows_env_var)
+}
+
+/// Detects the active search provider from shell `env` and process env first, falling back to
+/// Windows Registry environment variables only when no provider is configured in either tier.
+fn detect_search_provider_with_fallback(
+    env: &HashMap<OsString, OsString>,
+    process_lookup: &dyn Fn(&str) -> EnvEntry,
+    registry_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<SearchProvider> {
+    let shell_or_process = |var: &str| match lookup_map_env_entry(env, var) {
+        EnvEntry::Value(v) => Some(v),
+        EnvEntry::Cleared => None,
+        EnvEntry::Missing => match process_lookup(var) {
+            EnvEntry::Value(v) => Some(v),
+            EnvEntry::Cleared | EnvEntry::Missing => None,
+        },
+    };
+    if let Some(provider) = pick_search_provider(&shell_or_process) {
+        return Some(provider);
+    }
+
+    let from_registry = |var: &str| {
+        if !matches!(lookup_map_env_entry(env, var), EnvEntry::Missing)
+            || !matches!(process_lookup(var), EnvEntry::Missing)
+        {
+            return None;
+        }
+        let val = registry_lookup(var)?;
+        let trimmed = val.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    pick_search_provider(&from_registry)
 }
 
 /// Selects the search provider in precedence order using `lookup` (keyed providers first,
@@ -3776,17 +3951,6 @@ fn pick_search_provider(lookup: &dyn Fn(&str) -> Option<String>) -> Option<Searc
         }
         _ => None,
     }
-}
-
-/// Returns a trimmed, non-empty variable value from `env` first (shadowing process env), then `std::env`.
-fn search_env_value(env: &HashMap<OsString, OsString>, var: &str) -> Option<String> {
-    let from_shell = env
-        .iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(var))
-        .map(|(_, v)| v.to_string_lossy().into_owned());
-    let val = from_shell.or_else(|| std::env::var(var).ok())?;
-    let trimmed = val.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn detect_search_provider() -> Option<SearchProvider> {
@@ -5932,6 +6096,267 @@ mod tests {
         // Absent from the explicit map: process env is still consulted.
         let empty: HashMap<OsString, OsString> = HashMap::new();
         assert!(env_lookup_ci(Some(&empty), &["PATH"]).is_some());
+    }
+
+    #[test]
+    fn env_lookup_ci_registry_fallback_and_shadowing() {
+        use std::cell::Cell;
+
+        let empty = HashMap::new();
+        let no_process = |_: &str| EnvEntry::Missing;
+
+        // Missing from shell and process env -> reads from registry (trimmed).
+        let reg = |k: &str| match k {
+            "FASTSH_SSRF_ALLOW_CIDRS" => Some("  198.18.0.0/15  ".to_string()),
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            "NO_PROXY" => Some("   ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            env_lookup_ci_with_fallback(
+                Some(&empty),
+                &["FASTSH_SSRF_ALLOW_CIDRS"],
+                &no_process,
+                &reg
+            )
+            .as_deref(),
+            Some("198.18.0.0/15")
+        );
+        assert_eq!(
+            env_lookup_ci_with_fallback(
+                Some(&empty),
+                &["HTTPS_PROXY", "https_proxy"],
+                &no_process,
+                &reg
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        // Blank registry values are ignored.
+        assert_eq!(
+            env_lookup_ci_with_fallback(Some(&empty), &["NO_PROXY", "no_proxy"], &no_process, &reg),
+            None
+        );
+
+        // Case-variant aliases only hit the registry once.
+        let calls = Cell::new(0usize);
+        let counting_reg = |_: &str| -> Option<String> {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(
+            env_lookup_ci_with_fallback(
+                Some(&empty),
+                &["HTTP_PROXY", "http_proxy"],
+                &no_process,
+                &counting_reg,
+            ),
+            None
+        );
+        assert_eq!(calls.get(), 1);
+
+        // Process env override wins without consulting registry.
+        let proc_override = |k: &str| {
+            if k == "FASTSH_SSRF_ALLOW_CIDRS" {
+                EnvEntry::Value("10.20.0.0/16".to_string())
+            } else {
+                EnvEntry::Missing
+            }
+        };
+        let panic_reg = |_: &str| -> Option<String> {
+            panic!("registry must not be queried when process env provides a value")
+        };
+        assert_eq!(
+            env_lookup_ci_with_fallback(
+                Some(&empty),
+                &["FASTSH_SSRF_ALLOW_CIDRS"],
+                &proc_override,
+                &panic_reg,
+            )
+            .as_deref(),
+            Some("10.20.0.0/16")
+        );
+
+        // Shell env override wins over both process env and registry.
+        let mut shell_override = HashMap::new();
+        shell_override.insert(
+            OsString::from("FASTSH_SSRF_ALLOW_CIDRS"),
+            OsString::from("172.16.0.0/12"),
+        );
+        assert_eq!(
+            env_lookup_ci_with_fallback(
+                Some(&shell_override),
+                &["FASTSH_SSRF_ALLOW_CIDRS"],
+                &proc_override,
+                &panic_reg,
+            )
+            .as_deref(),
+            Some("172.16.0.0/12")
+        );
+
+        // Explicit blank shadowing in shell env or process env blocks registry fallback.
+        let mut shell_blank = HashMap::new();
+        shell_blank.insert(
+            OsString::from("FASTSH_SSRF_ALLOW_CIDRS"),
+            OsString::from("  "),
+        );
+        assert_eq!(
+            env_lookup_ci_with_fallback(
+                Some(&shell_blank),
+                &["FASTSH_SSRF_ALLOW_CIDRS"],
+                &no_process,
+                &reg,
+            ),
+            None
+        );
+        let proc_blank = |k: &str| {
+            if k == "FASTSH_SSRF_ALLOW_CIDRS" {
+                EnvEntry::Cleared
+            } else {
+                EnvEntry::Missing
+            }
+        };
+        assert_eq!(
+            env_lookup_ci_with_fallback(
+                Some(&empty),
+                &["FASTSH_SSRF_ALLOW_CIDRS"],
+                &proc_blank,
+                &reg,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_search_provider_registry_fallback_and_override_precedence() {
+        let empty = HashMap::new();
+        let no_process = |_: &str| EnvEntry::Missing;
+
+        // Picks up newly added HKCU/HKLM key when shell + process env have no provider.
+        let brave_reg =
+            |k: &str| (k == "BRAVE_API_KEY").then(|| "  bsa-from-registry  ".to_string());
+        assert_eq!(
+            detect_search_provider_with_fallback(&empty, &no_process, &brave_reg),
+            Some(SearchProvider::Brave("bsa-from-registry".into()))
+        );
+
+        // Blank registry values are skipped in favor of the next configured registry provider.
+        let mixed_reg = |k: &str| match k {
+            "BRAVE_API_KEY" => Some("   ".to_string()),
+            "TAVILY_API_KEY" => Some("tvly-from-registry".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            detect_search_provider_with_fallback(&empty, &no_process, &mixed_reg),
+            Some(SearchProvider::Tavily("tvly-from-registry".into()))
+        );
+
+        // Process env override wins even when a higher-precedence provider exists in registry.
+        let proc_tavily = |k: &str| {
+            if k == "TAVILY_API_KEY" {
+                EnvEntry::Value("tvly-process".to_string())
+            } else {
+                EnvEntry::Missing
+            }
+        };
+        let panic_reg = |_: &str| -> Option<String> {
+            panic!("registry must not be queried when shell/process env already has a provider")
+        };
+        assert_eq!(
+            detect_search_provider_with_fallback(&empty, &proc_tavily, &panic_reg),
+            Some(SearchProvider::Tavily("tvly-process".into()))
+        );
+
+        // Shell env override wins without touching registry.
+        let mut shell_exa = HashMap::new();
+        shell_exa.insert(OsString::from("EXA_API_KEY"), OsString::from("exa-shell"));
+        assert_eq!(
+            detect_search_provider_with_fallback(&shell_exa, &no_process, &panic_reg),
+            Some(SearchProvider::Exa("exa-shell".into()))
+        );
+
+        // Explicit blank shell env shadows that specific key in registry without hiding others.
+        let mut shell_clear_brave = HashMap::new();
+        shell_clear_brave.insert(OsString::from("BRAVE_API_KEY"), OsString::from(""));
+        let brave_and_tavily_reg = |k: &str| match k {
+            "BRAVE_API_KEY" => Some("bsa-reg".to_string()),
+            "TAVILY_API_KEY" => Some("tvly-reg".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            detect_search_provider_with_fallback(
+                &shell_clear_brave,
+                &no_process,
+                &brave_and_tavily_reg
+            ),
+            Some(SearchProvider::Tavily("tvly-reg".into()))
+        );
+        assert_eq!(
+            detect_search_provider_with_fallback(&shell_clear_brave, &no_process, &brave_reg),
+            None
+        );
+
+        // Explicit blank process env also shadows that key in registry.
+        let proc_clear_brave = |k: &str| {
+            if k == "BRAVE_API_KEY" {
+                EnvEntry::Cleared
+            } else {
+                EnvEntry::Missing
+            }
+        };
+        assert_eq!(
+            detect_search_provider_with_fallback(&empty, &proc_clear_brave, &brave_reg),
+            None
+        );
+
+        // Explicit KEENABLE_KEYLESS=0 in shell/process blocks registry KEENABLE_KEYLESS=1.
+        let mut shell_disable_keenable = HashMap::new();
+        shell_disable_keenable.insert(OsString::from("KEENABLE_KEYLESS"), OsString::from("0"));
+        let keenable_reg = |k: &str| (k == "KEENABLE_KEYLESS").then(|| "1".to_string());
+        assert_eq!(
+            detect_search_provider_with_fallback(
+                &shell_disable_keenable,
+                &no_process,
+                &keenable_reg
+            ),
+            None
+        );
+        assert_eq!(
+            detect_search_provider_with_fallback(&empty, &no_process, &keenable_reg),
+            Some(SearchProvider::Keenable(None))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_windows_env_var_reads_real_registry_sz_and_expand_sz() {
+        use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+
+        const SYS_ENV: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        assert_eq!(
+            read_reg_env_string(HKEY_LOCAL_MACHINE, SYS_ENV, "OS").as_deref(),
+            Some("Windows_NT")
+        );
+        assert!(
+            read_windows_env_var("OS").is_some(),
+            "read_windows_env_var must fall back from HKCU to HKLM for system env vars"
+        );
+
+        let comspec = read_reg_env_string(HKEY_LOCAL_MACHINE, SYS_ENV, "ComSpec")
+            .expect("ComSpec must exist in HKLM system environment");
+        assert!(
+            comspec.to_ascii_lowercase().ends_with("cmd.exe"),
+            "expected expanded cmd.exe path, got: {comspec}"
+        );
+        assert!(
+            !comspec.contains('%'),
+            "expected REG_EXPAND_SZ value to be expanded, got: {comspec}"
+        );
+
+        assert_eq!(
+            read_windows_env_var("FASTSH_NONEXISTENT_REG_VAR_ISSUE_189"),
+            None
+        );
     }
 
     #[test]
