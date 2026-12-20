@@ -75,6 +75,7 @@ enum CmdRole {
     Sed { need_script: bool, next_arg: SedNextArg, end_of_opts: bool, after_bare_i: bool },
     Awk { need_prog: bool, next_arg: AwkNextArg, end_of_opts: bool },
     Grep { is_rg: bool, need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
+    PathCmd,
     LiteralArgs,
     Other,
 }
@@ -294,7 +295,35 @@ fn path_rewrite_policy(state: &LexState, word_preview: Option<&str>) -> PathRewr
             }
         }
         CmdRole::LiteralArgs => PathRewritePolicy::SuppressMsys,
-        CmdRole::ExpectCmd { .. } | CmdRole::Other => PathRewritePolicy::Normal,
+        CmdRole::ExpectCmd { .. } | CmdRole::PathCmd | CmdRole::Other => PathRewritePolicy::Normal,
+    }
+}
+
+fn allows_dq_win_path_rewrite(
+    state: &LexState,
+    path_policy: PathRewritePolicy,
+    dq_open: usize,
+    word_start: Option<usize>,
+    bytes: &[u8],
+) -> bool {
+    if path_policy.suppress_win() {
+        return false;
+    }
+    let at_word_start = word_start == Some(dq_open);
+    if state.expect_redirect_target {
+        return at_word_start;
+    }
+    let after_opt_eq = word_start
+        .is_some_and(|ws| dq_open > ws && bytes[dq_open - 1] == b'=' && bytes[ws] == b'-');
+    match state.role {
+        CmdRole::ExpectCmd { .. } => at_word_start,
+        CmdRole::PathCmd | CmdRole::Sed { .. } | CmdRole::Grep { .. } => {
+            at_word_start || after_opt_eq
+        }
+        CmdRole::Awk { next_arg, .. } => {
+            next_arg != AwkNextArg::OtherArg && (at_word_start || after_opt_eq)
+        }
+        CmdRole::LiteralArgs | CmdRole::Other => false,
     }
 }
 
@@ -381,6 +410,13 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     end_of_opts: false,
                 },
                 "echo" | "printf" | "jq" => CmdRole::LiteralArgs,
+                "ls" | "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "diff"
+                | "stat" | "du" | "nl" | "fold" | "compact" | "outline" | "slice" | "iconv"
+                | "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" | "fd"
+                | "find" | "mkdir" | "rmdir" | "rm" | "cp" | "mv" | "touch" | "tee" | "cd"
+                | "basename" | "dirname" | "realpath" | "readlink" | "ln" | "chmod" => {
+                    CmdRole::PathCmd
+                }
                 _ => CmdRole::Other,
             };
         }
@@ -580,7 +616,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             }
             *need_pat = false;
         }
-        CmdRole::LiteralArgs | CmdRole::Other => {}
+        CmdRole::PathCmd | CmdRole::LiteralArgs | CmdRole::Other => {}
     }
 }
 
@@ -831,6 +867,10 @@ fn preprocess_command_full(cmd: &str) -> String {
 
         // Double-quoted segment `"..."`
         if b == b'"' {
+            let dq_open = i;
+            let dq_content_start = i + 1;
+            let allow_dq_win_rewrite =
+                allows_dq_win_path_rewrite(&state, path_policy, dq_open, word_start, bytes);
             out.push('"');
             i += 1;
             while i < bytes.len() {
@@ -863,17 +903,16 @@ fn preprocess_command_full(cmd: &str) -> String {
                         continue;
                     }
                 }
-                let at_dq_boundary = bytes[i - 1] == b'"'
-                    || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b',' | b';');
+                let at_dq_start = i == dq_content_start;
 
-                if !path_policy.suppress_win() && at_dq_boundary && match_unc_start(bytes, i, true) {
+                if allow_dq_win_rewrite && at_dq_start && match_unc_start(bytes, i, true) {
                     out.push_str("//");
                     i = rewrite_windows_path_segment(cmd, i + 2, true, &mut out);
                     continue;
                 }
 
-                if !path_policy.suppress_win()
-                    && at_dq_boundary
+                if allow_dq_win_rewrite
+                    && at_dq_start
                     && bytes[i].is_ascii_alphabetic()
                     && i + 2 < bytes.len()
                     && bytes[i + 1] == b':'
@@ -883,7 +922,12 @@ fn preprocess_command_full(cmd: &str) -> String {
                     out.push(drive);
                     out.push(':');
                     out.push('/');
-                    i = rewrite_windows_path_segment(cmd, i + 3, true, &mut out);
+                    let seg_start = if bytes[i + 2] == b'\\' && bytes.get(i + 3) == Some(&b'\\') {
+                        i + 4
+                    } else {
+                        i + 3
+                    };
+                    i = rewrite_windows_path_segment(cmd, seg_start, true, &mut out);
                     continue;
                 }
 

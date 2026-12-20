@@ -290,7 +290,11 @@ mod tests {
         );
         assert_eq!(
             preprocess_command(r#"echo "it's F:\a\b""#),
-            r#"echo "it's F:/a/b""#
+            r#"echo "it's F:\a\b""#
+        );
+        assert_eq!(
+            preprocess_command(r#"ls "F:\it's\a\b""#),
+            r#"ls "F:/it's/a/b""#
         );
         assert_eq!(
             preprocess_command(r#"echo 'C:\keep\single\quotes'"#),
@@ -2470,11 +2474,11 @@ mod tests {
         assert_eq!(sed_unquoted.exit_code, 0, "stderr: {}", sed_unquoted.stderr);
         assert_eq!(sed_unquoted.stdout.replace("\r\n", "\n"), "");
 
-        let dq_bs = run_command(r#"echo "C:\dir\\""#, Some(&cwd), None)
+        let dq_bs = run_command(&format!(r#"ls "{cwd}\\""#), Some(&cwd), None)
             .await
             .unwrap();
         assert_eq!(dq_bs.exit_code, 0, "stderr: {}", dq_bs.stderr);
-        assert_eq!(dq_bs.stdout.trim(), "C:/dir/");
+        assert!(dq_bs.stdout.contains("d.txt"), "stdout: {:?}", dq_bs.stdout);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -5277,8 +5281,9 @@ mod tests {
 
     #[test]
     fn preprocess_preserves_regex_and_script_patterns_while_rewriting_paths() {
-        // Pattern / script / program positions must keep drive-like and UNC-like tokens verbatim,
-        // while file paths, -f/--file paths, redirect targets, and `echo` keep existing rewrites.
+        // Pattern / script / program positions and literal-arg commands like `echo` must keep
+        // drive-like and UNC-like tokens verbatim, while file paths, -f/--file paths, and redirect
+        // targets keep path rewrites.
         assert_eq!(
             preprocess_command(r#"rg "s:\d+" C:\dir\f.txt"#),
             r#"rg "s:\d+" C:/dir/f.txt"#
@@ -5382,7 +5387,7 @@ mod tests {
         );
         assert_eq!(
             preprocess_command(r#"echo "it's F:\a\b""#),
-            r#"echo "it's F:/a/b""#
+            r#"echo "it's F:\a\b""#
         );
 
         // Unquoted `$(...)` occupying pattern / script / program positions must still advance
@@ -5650,5 +5655,136 @@ mod tests {
         assert_eq!(fs::read(&latin_path).unwrap(), raw_latin);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn double_quoted_strings_preserve_windows_paths_and_backslashes_issue205() {
+        // Preprocess checks: non-path commands must not turn backslashes or `\\` into `/` or `//`.
+        assert_eq!(
+            preprocess_command(r#"echo "C:\Users\Ege""#),
+            r#"echo "C:\Users\Ege""#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "C:\\Users\\Ege""#),
+            r#"echo "C:\Users\Ege""#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "UNC \\server\share\file""#),
+            r#"echo "UNC \server\share\file""#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "UNC \\\\server\\share\\file""#),
+            r#"echo "UNC \\server\share\file""#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo '{"path":"C:\\Users\\Ege\\"}'"#),
+            r#"echo '{"path":"C:\\Users\\Ege\\"}'"#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "{\"path\":\"C:\\Users\\Ege\"}""#),
+            r#"echo "{\"path\":\"C:\Users\Ege\"}""#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "{\"path\":\"C:\\\\Users\\\\Ege\"}""#),
+            r#"echo "{\"path\":\"C:\\Users\\Ege\"}""#
+        );
+        assert_eq!(
+            preprocess_command(r#"jq --arg p "C:\Users\Ege" -n '$p'"#),
+            r#"jq --arg p "C:\Users\Ege" -n '$p'"#
+        );
+        assert_eq!(
+            preprocess_command(r#"jq --arg p "C:\\Users\\Ege" -n '$p'"#),
+            r#"jq --arg p "C:\Users\Ege" -n '$p'"#
+        );
+        assert_eq!(
+            preprocess_command(r#"python -c "print(\"C:\\Users\\Ege\")""#),
+            r#"python -c "print(\"C:\Users\Ege\")""#
+        );
+        assert_eq!(
+            preprocess_command(r#"python -c "print('C:\Users\Ege')""#),
+            r#"python -c "print('C:\Users\Ege')""#
+        );
+        assert_eq!(
+            preprocess_command(r#"node -e "console.log(\"C:\\Users\\Ege\")""#),
+            r#"node -e "console.log(\"C:\Users\Ege\")""#
+        );
+        assert_eq!(
+            preprocess_command(r#"node -e "console.log('UNC \\server\share\file')""#),
+            r#"node -e "console.log('UNC \server\share\file')""#
+        );
+        assert_eq!(
+            preprocess_command(r#"P="C:\Users\Ege"; echo "$P""#),
+            r#"P="C:\Users\Ege"; echo "$P""#
+        );
+
+        // Explicit path operands still normalize without ever turning `C:\\` into `C://`.
+        assert_eq!(
+            preprocess_command(r#"cat "C:\path\file.txt""#),
+            r#"cat "C:/path/file.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"cat "C:\\path\\file.txt""#),
+            r#"cat "C:/path/file.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "C:\Users\Ege" > "C:\My Dir\out.txt""#),
+            r#"echo "C:\Users\Ege" > "C:/My Dir/out.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#""C:\Program Files\Git\bin\git.exe" status"#),
+            r#""C:/Program Files/Git/bin/git.exe" status"#
+        );
+
+        // End-to-end execution checks for echo, JSON, jq --arg, regex, and heredoc.
+        let cases = [
+            (r#"echo "C:\Users\Ege""#, "C:\\Users\\Ege\n"),
+            (r#"echo "C:\\Users\\Ege""#, "C:\\Users\\Ege\n"),
+            (r#"echo "C:\\\\Users\\\\Ege""#, "C:\\\\Users\\\\Ege\n"),
+            (
+                r#"echo "UNC \\server\share\file""#,
+                "UNC \\server\\share\\file\n",
+            ),
+            (
+                r#"echo "UNC \\\\server\\share\\file""#,
+                "UNC \\\\server\\share\\file\n",
+            ),
+            (
+                r#"echo '{"path":"C:\\Users\\Ege\\"}'"#,
+                "{\"path\":\"C:\\\\Users\\\\Ege\\\\\"}\n",
+            ),
+            (
+                r#"echo "{\"path\":\"C:\\Users\\Ege\"}""#,
+                "{\"path\":\"C:\\Users\\Ege\"}\n",
+            ),
+            (
+                r#"echo "{\"path\":\"C:\\\\Users\\\\Ege\"}""#,
+                "{\"path\":\"C:\\\\Users\\\\Ege\"}\n",
+            ),
+            (
+                r#"jq --arg p "C:\Users\Ege" -n '$p'"#,
+                "\"C:\\\\Users\\\\Ege\"\n",
+            ),
+            (
+                r#"jq --arg p "C:\\Users\\Ege" -n '$p'"#,
+                "\"C:\\\\Users\\\\Ege\"\n",
+            ),
+            (
+                r#"jq --arg u "UNC \\\\server\\share\\file" -n '$u'"#,
+                "\"UNC \\\\\\\\server\\\\share\\\\file\"\n",
+            ),
+            (
+                r#"printf '%s\n' 'C:\Users\Ege' | rg -F "C:\Users\Ege""#,
+                "C:\\Users\\Ege\n",
+            ),
+            (
+                "cat <<'EOF'\nC:\\Users\\Ege\n\\\\server\\share\\file\nEOF",
+                "C:\\Users\\Ege\n\\\\server\\share\\file\n",
+            ),
+        ];
+        for (cmd, want) in cases {
+            let res = run_command(cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.exit_code, 0, "cmd={cmd:?} stderr={}", res.stderr);
+            assert_eq!(res.stdout.replace("\r\n", "\n"), want, "cmd={cmd:?}");
+        }
     }
 }
